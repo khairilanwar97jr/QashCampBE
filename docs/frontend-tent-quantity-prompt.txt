@@ -1,0 +1,59 @@
+Frontend handoff prompt: multiple tents per booking
+
+Checkout endpoint selection
+- In the standalone Dome & Shelter section, submit Small Dome (11), Auto
+  Dome (12), and Large Tarp (13) to POST /api/bookings/book-standalone.
+- The regular tent checkout continues to use POST /api/bookings/book.
+
+Update qashcampfe to let a customer select multiple units of the same tent
+package. Keep the existing booking page and controls for other packages.
+
+- For tents, fetch GET /api/packages/:id/tent-availability?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD.
+  Use availableQuantity as the maximum selection for the full date range.
+  Start at quantity 1. Recheck when dates change, clamp the selection to the
+  new maximum, and disable checkout if no unit is available. A 404 means
+  the package has no tent inventory, so use its existing flow. For tent
+  calendar cells, use the availability endpoint with startDate=endDate when
+  needed. The existing blocked-dates response can block a date after just
+  one booking and does not reflect the available count for multiple tents.
+- Include quantity and total in POST /api/bookings/book. Quantity is a
+  positive integer and defaults to 1 at the backend. Use /book for both
+  BOOKING and WALK_IN. On /book, keep quantity at 1 for packages without
+  tent inventory. Dome & Shelter standalone rentals use /book-standalone
+  and support multiple units when stock is available.
+- Calculate rental as package price per unit multiplied by quantity. Multiply
+  the deposit per unit by quantity as well. The existing per-unit deposit is
+  RM100 for Rimbayu, Gelora and Belantara, RM0 for Voucher, and RM50 otherwise.
+- For BOOKING, total is the combined deposit only. For WALK_IN, total is
+  rental + combined deposit + selected add-ons + the existing extra-night
+  charge. Keep add-ons at the quantities the customer explicitly selected.
+  Keep the RM50 extra-night rate per booking. Exclude the RM1.25 FPX fee from
+  total. The backend adds it when creating each payment link.
+- Example for Senja x 2, with no add-ons or extra nights: rental RM200,
+  deposit RM100. Send total: 100 for BOOKING or total: 300 for WALK_IN.
+- On a 409, show the backend message, refresh availability, and keep the form
+  details. On a total mismatch, refresh pricing and show the backend message.
+- For final payment, load GET /api/bookings/getBooking?ref=... and display the
+  returned quantity. Use the recorded package_price per unit and deposit_amount
+  already combined for the booking. For old records with no package_price,
+  fall back to package.price. Use recorded total_paid for the remaining
+  balance. Send the existing bookingId, addOns, extraNightCount and optional
+  summarySnapshot to POST /api/bookings/pay-final. The backend reads quantity
+  from the reservation, and the response amount includes FPX.
+- Verify Senja x 2 in both booking modes, a stock conflict, and the existing
+  one-unit flow. Do not change unrelated package booking behaviour.
+
+Standalone dome and tarp checkout
+- Use POST /api/bookings/book-standalone for Small Dome (packageId 11),
+  Auto Dome (12), and Large Tarp (13). Send type: "WALK_IN", packageId,
+  quantity, total and the same customer and date fields as /book.
+- Use GET /api/addon/availability for the selected dates. For standalone
+  package IDs 11, 12 and 13, read availableQuantity for add-on IDs 18, 19
+  and 20 respectively. Use that quantity as the limit for the selector.
+- Rental and deposit both multiply by quantity. Two Small Domes cost
+  RM100 rental plus RM100 deposit, so send total: 200 before FPX, with
+  no extra nights or extras. Use the existing extra-night rules.
+- Keep the package's own add-on ID (18, 19, or 20) out of addOns.
+  The backend records that item with the selected quantity in
+  booking_addon_reservation. For a 409, show the message and refresh stock.
+- Keep POST /api/bookings/book for regular tent checkout.

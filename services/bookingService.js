@@ -1,4 +1,6 @@
 const bookingRepo = require("../repositories/bookingRepo");
+const { getTentAvailability } = require("./tentAvailabilityService");
+const { getAddOnAvailability } = require("./addOnService");
 const { createBill, getBill } = require("../utils/billplz");
 const PAYMENT_STATUS = require("../constants/paymentStatus");
 const generateBookingRef = require("../utils/generateBookingRef");
@@ -6,47 +8,70 @@ const PACKAGE_NAMES = require("../constants/packageConstants");
 const { toLatestBooking } = require("../dto/latestBooking");
 const { sendPaymentReceipt } = require("../utils/email");
 
+function getDepositPerUnit(packageName) {
+  switch (packageName) {
+    case PACKAGE_NAMES.RIMBAYU:
+    case PACKAGE_NAMES.GELORA:
+    case PACKAGE_NAMES.BELANTARA:
+      return 100;
+    case PACKAGE_NAMES.VOUCHER:
+      return 0;
+    default:
+      return 50;
+  }
+}
+
+async function checkTentQuantity({ packageId, startDate, endDate, quantity = 1 }) {
+  const availability = await getTentAvailability(packageId, startDate, endDate);
+  if (!availability) {
+    if (quantity !== 1) throw new Error("A quantity greater than 1 is only supported for tent packages.");
+    return;
+  }
+
+  if (quantity > availability.availableQuantity) {
+    const error = new Error("Not enough tents for the selected dates. Available units: " + availability.availableQuantity + ".");
+    error.code = "PT409";
+    throw error;
+  }
+}
+
 // --------------------
 // CREATE BOOKING + PAYMENT
 // --------------------
-async function createBookingAndPayment(bookingData) {
+async function checkStandaloneStock({ startDate, endDate, quantity = 1 }, addonId) {
+  const items = await getAddOnAvailability(startDate, endDate);
+  const item = items.find(({ id }) => Number(id) === addonId);
+  const availableQuantity = item?.available ? item.availableQuantity : 0;
+
+  if (quantity > availableQuantity) {
+    const error = new Error("Not enough stock for the selected dates. Available units: " + availableQuantity + ".");
+    error.code = "PT409";
+    throw error;
+  }
+}
+
+async function createStandaloneBookingAndPayment(bookingData) {
+  if (bookingData.type !== "WALK_IN") {
+    throw new Error("Standalone rentals require type WALK_IN.");
+  }
+
+  return createBookingAndPayment(bookingData, { standalone: true });
+}
+
+async function createBookingAndPayment(bookingData, { standalone = false } = {}) {
 
   const bookingRef = generateBookingRef();
 
   const isWalkIn = bookingData.type === "WALK_IN";
-  let depositAmount;
-
-const pkgDataForDepo = await bookingRepo.getPackageById(bookingData.packageId);
-
-if (!pkgDataForDepo) {
-  throw new Error("Package not found");
-}
-
-// Business rules
-if (
-  pkgDataForDepo.name === PACKAGE_NAMES.RIMBAYU ||
-  pkgDataForDepo.name === PACKAGE_NAMES.GELORA ||
-  pkgDataForDepo.name === PACKAGE_NAMES.BELANTARA
-) {
-  depositAmount = 100;
-} else if (pkgDataForDepo.name === PACKAGE_NAMES.VOUCHER) {
-  depositAmount = 0;
-} else {
-  depositAmount = 50;
-}
-
-  const FPX_FEE = 1.25;
-
-  // ==================================================
-  // 1️⃣ GET PACKAGE PRICE (FROM DB)
-  // ==================================================
+  const quantity = bookingData.quantity ?? 1;
   const pkgData = await bookingRepo.getPackageById(bookingData.packageId);
-
-  if (!pkgData) {
-    throw new Error("Package not found");
+  if (standalone && pkgData.add_on_item_id == null) {
+    throw new Error("This package is not available as a standalone rental.");
   }
 
-  const packagePrice = pkgData.price;
+  const depositAmount = getDepositPerUnit(pkgData.name) * quantity;
+  const FPX_FEE = 1.25;
+  const packagePrice = Number(pkgData.price) * quantity;
 
   // ==================================================
   // 2️⃣ CALCULATE ADD-ONS
@@ -105,6 +130,12 @@ if (
 // ==================================================
 // 6️⃣ SAVE BOOKING (ONLY AFTER VALIDATION)
 // ==================================================
+if (standalone) {
+  await checkStandaloneStock(bookingData, Number(pkgData.add_on_item_id));
+} else {
+  await checkTentQuantity(bookingData);
+}
+
 const booking = await bookingRepo.createBookingWithAddons(
   bookingData,
   bookingRef
@@ -146,17 +177,7 @@ if (bookingData.summarySnapshot) {
   // ==================================================
   // 8️⃣ DETERMINE BILL AMOUNT
   // ==================================================
-  let billAmount;
-
-  if (isWalkIn) {
-    billAmount =
-      packagePrice +
-      addOnTotal +
-      nightTotal +
-      depositAmount + FPX_FEE;
-  } else {
-    billAmount = depositAmount + FPX_FEE
-  }
+  const billAmount = expectedTotal + FPX_FEE;
 
   // ==================================================
   // 9️⃣ CREATE BILLPLZ PAYMENT
@@ -164,7 +185,7 @@ if (bookingData.summarySnapshot) {
   const billUrl = await createBill({
     name: `${booking.first_name} ${booking.last_name}`,
     email: booking.email_addr,
-    amount: billAmount * 100,
+    amount: Math.round(billAmount * 100),
     bookingId: booking.id,
     bookingRef: booking.booking_ref,
     paymentType: isWalkIn ? "FULL" : "DEPOSIT"
@@ -271,11 +292,15 @@ async function applyVerifiedPayment({
   let paymentStatus = PAYMENT_STATUS.FAILED;
   let newTotalPaid = booking.total_paid || 0;
 
-  // Determine deposit based on package
   let deposit = booking.deposit_amount;
-  if (booking.package_id === 7) {
-    deposit = 100;
+  if (deposit == null) {
+    const [pkg, quantity] = await Promise.all([
+      bookingRepo.getPackageById(booking.package_id),
+      bookingRepo.getTentReservationQuantity(booking.id, booking.package_id),
+    ]);
+    deposit = getDepositPerUnit(pkg.name) * quantity;
   }
+  deposit = Number(deposit);
 
   if (normalizedPaymentType === "DEPOSIT") {
     paymentStatus = PAYMENT_STATUS.DEPOSIT_PAID;
@@ -409,8 +434,9 @@ async function createFinalPayment({
   // ==================================================
   // 1️⃣ GET BASE DATA
   // ==================================================
-  const pkgData = await bookingRepo.getPackageById(booking.package_id);
-  const packagePrice = pkgData.price;
+  const quantity = await bookingRepo.getTentReservationQuantity(booking.id, booking.package_id);
+  const unitPrice = booking.package_price ?? (await bookingRepo.getPackageById(booking.package_id)).price;
+  const packagePrice = Number(unitPrice) * quantity;
 
   const addOnTotal = addOns?.length
     ? await bookingRepo.getAddonTotal(addOns)
@@ -424,7 +450,7 @@ async function createFinalPayment({
 
   const nightTotal = extraNightCount * NIGHT_RATE;
 
-  const depositAmount = booking.deposit_amount;
+  const depositAmount = Number(booking.deposit_amount ?? 0);
 
   // ==================================================
   // 2️⃣ FULL BUSINESS TOTAL (NO FPX)
@@ -473,7 +499,11 @@ async function createFinalPayment({
 
 //get booking ref method 
 async function getBookingByRef(bookingRef) {
-  return await bookingRepo.getBookingByRef(bookingRef);
+  const booking = await bookingRepo.getBookingByRef(bookingRef);
+  if (!booking) return booking;
+
+  const quantity = await bookingRepo.getTentReservationQuantity(booking.id, booking.package_id);
+  return { ...booking, quantity };
 }
 
 //clacualate total amount for add on and extra night  
@@ -524,7 +554,7 @@ async function createBookingAndPaymentLiveTest(bookingData) {
     throw new Error("Package not found");
   }
 
-  const packagePrice = pkgData.price;
+  const packagePrice = Number(pkgData.price) * (bookingData.quantity ?? 1);
 
   // ==================================================
   // 2️⃣ ADD-ONS (same)
@@ -559,6 +589,8 @@ async function createBookingAndPaymentLiveTest(bookingData) {
   // ==================================================
   // 5️⃣ SAVE BOOKING (same)
   // ==================================================
+  await checkTentQuantity(bookingData);
+
   const booking = await bookingRepo.createBookingWithAddons(
     bookingData,
     bookingRef
@@ -622,6 +654,7 @@ async function createBookingAndPaymentLiveTest(bookingData) {
 
 module.exports = {
   createBookingAndPayment,
+  createStandaloneBookingAndPayment,
   handleBillplzCallback,
   getBookingStatus,
   getLatestBookings,

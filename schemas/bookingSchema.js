@@ -17,10 +17,11 @@ const bookingSchema = z.object({
   address2: z.string().optional(),
   address3: z.string().optional(),
 
-  startDate: z.string(),   // you can upgrade to date later
-  endDate: z.string(),
+  startDate: z.iso.date(),
+  endDate: z.iso.date(),
 
   packageId: z.number(),
+  quantity: z.number().int().positive().default(1),
 
   addOns: z.array(addOnSchema).default([]).superRefine((addOns, ctx) => {
     const seen = new Set();
@@ -49,6 +50,9 @@ const bookingSchema = z.object({
 
   // 👈 ADD THIS LINE TO VALIDATE THE BASE64 STRING
   summarySnapshot: z.string().optional()
+}).refine(({ startDate, endDate }) => startDate <= endDate, {
+  path: ["endDate"],
+  message: "End date must be on or after the start date",
 });
 
 module.exports = bookingSchema;

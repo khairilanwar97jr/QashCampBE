@@ -21,11 +21,12 @@ async function createBookingWithAddons(bookingData, bookingRef, paymentStatus = 
     campPlace,
     noId,
     addOns = [],
+    quantity = 1,
   } = bookingData;
 
 const { data: pkg, error: pkgError } = await supabase
   .from("package")
-  .select("price")
+  .select("price, add_on_item_id")
   .eq("id", packageId)
   .single();
 
@@ -35,7 +36,19 @@ if (!pkg) {
   throw new Error("Package not found");
 }
 
+if (pkg.add_on_item_id != null && addOns.some(({ addonId }) => addonId === Number(pkg.add_on_item_id))) {
+  throw new Error("This item is already included in the standalone package.");
+}
+
 console.log("PACKAGE PRICE:", pkg.price);
+
+  const { data: tents, error: tentError } = await supabase
+    .from("tent")
+    .select("id")
+    .eq("package_id", packageId)
+    .limit(1);
+
+  if (tentError) throw tentError;
 
   // 1️⃣ Insert booking
   const { data: booking, error: bookingError } = await supabase
@@ -84,9 +97,29 @@ console.log("PACKAGE PRICE:", pkg.price);
 
   if (bookingError) throw bookingError;
 
+  if (tents.length > 0) {
+    const { error: reservationError } = await supabase
+      .from("booking_tent_reservation")
+      .insert({
+        booking_id: booking.id,
+        package_id: packageId,
+        quantity,
+        start_date: startDate,
+        end_date: endDate,
+        status: 1,
+      });
+
+    if (reservationError) throw reservationError;
+  }
+
   // 2️⃣ Insert addons
-  if (addOns.length > 0) {
-    const addonRows = addOns.map(({ addonId, quantity }) => ({
+  const reservedAddOns = [...addOns];
+  if (pkg.add_on_item_id != null) {
+    reservedAddOns.push({ addonId: pkg.add_on_item_id, quantity });
+  }
+
+  if (reservedAddOns.length > 0) {
+    const addonRows = reservedAddOns.map(({ addonId, quantity }) => ({
       booking_id: booking.id,
       addon_id: addonId,
       quantity,
@@ -393,6 +426,18 @@ async function updateBillplzId(id, billplzId) {
   if (error) throw error;
 }
 
+async function getTentReservationQuantity(bookingId, packageId) {
+  const { data, error } = await supabase
+    .from("booking_tent_reservation")
+    .select("quantity")
+    .eq("booking_id", bookingId)
+    .eq("package_id", packageId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data?.quantity ?? 1;
+}
+
 //get booking ref 
 async function getBookingByRef(bookingRef) {
 
@@ -558,6 +603,7 @@ module.exports = {
   searchBooking,
   getAddonTotal,
   getBookingByRef,
+  getTentReservationQuantity,
   getPackageById,
   saveBookingAttachment,
   getAttachmentByRef,

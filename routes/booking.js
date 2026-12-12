@@ -4,12 +4,12 @@ const bookingService = require('../services/bookingService');
 const bookingSchema = require("../schemas/bookingSchema");
 
 // Create booking + generate payment link
-router.post("/book", async (req, res) => {
+const createBookingHandler = (createBooking) => async (req, res) => {
   try {
     // 🔥 VALIDATE HERE
     const bookingData = bookingSchema.parse(req.body);
 
-    const result = await bookingService.createBookingAndPayment(bookingData);
+    const result = await createBooking(bookingData);
 
     res.json({
       success: true,
@@ -21,12 +21,15 @@ router.post("/book", async (req, res) => {
   } catch (err) {
     console.error(err);
 
-    res.status(400).json({
+    res.status(err.code === "PT409" ? 409 : 400).json({
       success: false,
       message: err.message
     });
   }
-});
+};
+
+router.post("/book", createBookingHandler(bookingService.createBookingAndPayment));
+router.post("/book-standalone", createBookingHandler(bookingService.createStandaloneBookingAndPayment));
 
 router.post('/billplz-callback', async (req, res) => {
   const billplzId = req.body?.id;
@@ -254,7 +257,7 @@ router.post("/book-live-test", async (req, res) => {
   } catch (err) {
     console.error(err);
 
-    res.status(400).json({
+    res.status(err.code === "PT409" ? 409 : 400).json({
       success: false,
       message: err.message
     });
